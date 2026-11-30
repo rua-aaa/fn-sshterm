@@ -5,6 +5,8 @@ data/
 .DS_Store
 fpk-project/**/node_modules/
 fpk-project/**/data/
+fpk-project/sshterm/app/server/index.js
+fpk-project/sshterm/app/server/web/
 fpk-tools/*.exe
 release/*.fpk
 web/dist/
