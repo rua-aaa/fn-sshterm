@@ -299,42 +299,6 @@ const connectLocalShell = async () => {
   openSocket(session);
 };
 
-/** SSH 到探测到的本机地址 */
-const connectLocal = async () => {
-  await loadSelf();
-  const rec = selfInfo.value?.ssh?.recommended || { host: '127.0.0.1', port: 22, open: false };
-  const hostname = selfInfo.value?.hostname || 'NAS';
-  const lan = (selfInfo.value?.addresses || []).map((a) => a.address).find(Boolean) || '';
-  const openCandidates = (selfInfo.value?.ssh?.candidates || []).filter((c) => c.open);
-  const best = openCandidates[0] || rec;
-  const existing =
-    profiles.value.find((p) => p.remark === 'local') ||
-    profiles.value.find((p) => p.host === best.host) ||
-    profiles.value.find((p) => p.host === '127.0.0.1');
-
-  openQuick({
-    id: existing?.id || '',
-    name: existing?.name || `SSH 本机 ${hostname}`,
-    host: best.host || existing?.host || '127.0.0.1',
-    port: best.port || existing?.port || 22,
-    username: existing?.username || 'root',
-    password: existing?.password || '',
-    privateKey: existing?.privateKey || '',
-    passphrase: existing?.passphrase || '',
-    auth: existing?.auth || 'password',
-    remark: 'local',
-    save: true,
-  });
-
-  if (!(selfInfo.value?.ssh?.anyOpen)) {
-    ElMessage.warning(
-      lan
-        ? `未探测到开放的 SSH。runtime=${selfInfo.value?.runtime}。可先点「本机 Shell」，或开启 SSH 后试 ${lan}:22`
-        : `未探测到开放的 SSH。请点「本机 Shell」验证服务，或在 fnOS 开启 SSH`
-    );
-  }
-};
-
 const blankProfile = () => ({
   id: '',
   name: '',
@@ -435,6 +399,10 @@ const onKeyFile = async (file) => {
   const raw = file.raw;
   if (!raw) return;
   const text = await raw.text();
+  if (!/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(text)) {
+    ElMessage.error('所选文件不是私钥：内容缺少 -----BEGIN ... PRIVATE KEY----- 头，请确认选的是私钥文件');
+    return;
+  }
   quick.privateKey = text;
   quick.auth = 'key';
   ElMessage.success('已载入私钥内容');
@@ -478,6 +446,23 @@ const safeWrite = (session, text) => {
   }
 };
 
+/** 构造 connect 报文：sendConnect 与 onTermReady 竞态补发共用同一结构 */
+const sessionMode = (cfg) => cfg.mode || (cfg.host === 'local' || cfg.host === 'shell' ? 'local' : 'ssh');
+
+const buildConnectData = (session, size) => ({
+  sessionId: session.id,
+  mode: sessionMode(session.cfg),
+  host: session.cfg.host,
+  port: session.cfg.port,
+  username: session.cfg.username,
+  password: session.cfg.password,
+  privateKey: session.cfg.privateKey,
+  passphrase: session.cfg.passphrase,
+  auth: session.cfg.auth,
+  cols: size.cols,
+  rows: size.rows,
+});
+
 const openSocket = (session) => {
   if (session.ws) {
     try {
@@ -491,7 +476,7 @@ const openSocket = (session) => {
   }
 
   session.status = 'connecting';
-  const mode = session.cfg.mode || (session.cfg.host === 'local' || session.cfg.host === 'shell' ? 'local' : 'ssh');
+  const mode = sessionMode(session.cfg);
   session.message =
     mode === 'ssh'
       ? `正在连接 ${session.cfg.username}@${session.cfg.host}`
@@ -538,24 +523,7 @@ const openSocket = (session) => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     const api = session.termApi;
     const size = api && typeof api.getSize === 'function' ? api.getSize() : { cols: 80, rows: 24 };
-    ws.send(
-      JSON.stringify({
-        type: 'connect',
-        data: {
-          sessionId: session.id,
-          mode,
-          host: session.cfg.host,
-          port: session.cfg.port,
-          username: session.cfg.username,
-          password: session.cfg.password,
-          privateKey: session.cfg.privateKey,
-          passphrase: session.cfg.passphrase,
-          auth: session.cfg.auth,
-          cols: size.cols,
-          rows: size.rows,
-        },
-      })
-    );
+    ws.send(JSON.stringify({ type: 'connect', data: buildConnectData(session, size) }));
     safeWrite(session, `\x1b[36m[sshterm]\x1b[0m connect sent mode=${mode} ${size.cols}x${size.rows}\r\n`);
   };
 
@@ -671,26 +639,7 @@ const onTermReady = (session, api) => {
   session.termApi = api;
   // if connect raced ahead of xterm mount, re-send connect once socket is open
   if (session.ws && session.ws.readyState === WebSocket.OPEN && session.status === 'connecting') {
-    const mode = session.cfg.mode || (session.cfg.host === 'local' ? 'local' : 'ssh');
-    const size = api.getSize();
-    session.ws.send(
-      JSON.stringify({
-        type: 'connect',
-        data: {
-          sessionId: session.id,
-          mode,
-          host: session.cfg.host,
-          port: session.cfg.port,
-          username: session.cfg.username,
-          password: session.cfg.password,
-          privateKey: session.cfg.privateKey,
-          passphrase: session.cfg.passphrase,
-          auth: session.cfg.auth,
-          cols: size.cols,
-          rows: size.rows,
-        },
-      })
-    );
+    session.ws.send(JSON.stringify({ type: 'connect', data: buildConnectData(session, api.getSize()) }));
   }
 };
 

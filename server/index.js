@@ -279,7 +279,16 @@ function canNsenter() {
   return bins.find((p) => fs.existsSync(p)) || null;
 }
 
+/** /api/self 探测结果缓存（端口探测串行耗时，避免高频请求拖慢服务） */
+const SELF_CACHE_TTL = 30_000;
+const selfCache = { payload: null, at: 0 };
+
 async function selfHandler(_req, res) {
+  // 探测结果缓存：串行端口探测最坏耗时数秒，30s 内重复请求直接命中缓存
+  const now = Date.now();
+  if (selfCache.payload && now - selfCache.at < SELF_CACHE_TTL) {
+    return sendJson(res, selfCache.payload);
+  }
   const hostname = os.hostname();
   const lan = collectAddresses();
   const rt = detectRuntime();
@@ -327,7 +336,7 @@ async function selfHandler(_req, res) {
     probed.find((c) => c.host === '127.0.0.1') ||
     probed[0] || { host: '127.0.0.1', port: 22, open: false };
 
-  sendJson(res, {
+  const payload = {
     ok: true,
     version: VERSION,
     hostname,
@@ -366,7 +375,10 @@ async function selfHandler(_req, res) {
       rt.runtime === 'docker'
         ? '当前在容器内运行。优先点「本机 Shell」验证服务；SSH 请用探测到的开放地址，或到 fnOS 开启 SSH 后再连 127.0.0.1/LAN IP。'
         : '当前进程不在容器内。可点「本机 Shell」或 SSH 到 127.0.0.1（需系统已开启 SSH）。',
-  });
+  };
+  selfCache.payload = payload;
+  selfCache.at = now;
+  sendJson(res, payload);
 }
 
 function indexHandler(_req, res) {
