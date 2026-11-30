@@ -81,7 +81,7 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { deleteProfile, fetchProfiles, saveProfile } from '@/api/api';
+import { deleteProfile, fetchProfiles, fetchSecret, saveProfile } from '@/api/api';
 
 const list = ref([]);
 const show = ref(false);
@@ -106,12 +106,29 @@ const load = async () => {
   try {
     list.value = (await fetchProfiles()) || [];
   } catch (e) {
+    if (e.status === 401) {
+      ElMessage.warning('未授权：请先在「会话」页完成访问令牌输入');
+      return;
+    }
     ElMessage.error(e.message || '加载失败');
   }
 };
 
-const openEdit = (row) => {
-  Object.assign(form, empty(), row || {});
+const openEdit = async (row) => {
+  if (row && row.id) {
+    // 列表接口已脱敏，编辑时按需拉取已保存凭据，避免留空保存后覆盖丢失
+    const filled = { ...row };
+    try {
+      const r = await fetchSecret(row.id);
+      const d = (r && r.data) || {};
+      filled.password = d.password || '';
+      filled.privateKey = d.privateKey || '';
+      filled.passphrase = d.passphrase || '';
+    } catch {}
+    Object.assign(form, empty(), filled);
+  } else {
+    Object.assign(form, empty());
+  }
   show.value = true;
 };
 

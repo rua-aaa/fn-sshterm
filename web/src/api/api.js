@@ -1,4 +1,19 @@
 const BASE = import.meta.env.DEV ? '' : '';
+const TOKEN_KEY = 'sshterm-token';
+
+export function getToken() {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setToken(t) {
+  try {
+    localStorage.setItem(TOKEN_KEY, t || '');
+  } catch {}
+}
 
 /** Detect reverse-proxy / gateway prefix such as /app/sshterm */
 export function apiBase() {
@@ -9,9 +24,14 @@ export function apiBase() {
 }
 
 function request(url, options = {}) {
-  return fetch(BASE + apiBase() + url, {
-    headers: { 'Content-Type': 'application/json' },
+  const token = getToken();
+  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const qs =
+    token && !url.includes('token=') ? `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}` : url;
+  return fetch(BASE + apiBase() + qs, {
     ...options,
+    headers,
   }).then(async (res) => {
     const text = await res.text();
     let data;
@@ -22,7 +42,9 @@ function request(url, options = {}) {
     }
     if (!res.ok) {
       const message = (data && data.message) || res.statusText || '请求失败';
-      throw new Error(message);
+      const err = new Error(message);
+      err.status = res.status;
+      throw err;
     }
     return data;
   });
@@ -43,6 +65,22 @@ export function deleteProfile(id) {
   return request(`/api/profiles/${id}`, { method: 'DELETE' });
 }
 
+/** 单条获取已保存凭据（列表接口已脱敏，连接时按需取） */
+export function fetchSecret(id) {
+  return request(`/api/profiles/${id}/secret`);
+}
+
+/** 令牌校验：成功返回 true，401 返回 false */
+export async function checkToken() {
+  try {
+    await request('/api/auth', { method: 'POST' });
+    return true;
+  } catch (e) {
+    if (e.status === 401) return false;
+    throw e;
+  }
+}
+
 export function fetchSelf() {
   return request('/api/self');
 }
@@ -50,5 +88,6 @@ export function fetchSelf() {
 export function wsUrl() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const host = location.host || 'localhost:1070';
-  return `${proto}://${host}${apiBase()}/ws/ssh`;
+  const token = getToken();
+  return `${proto}://${host}${apiBase()}/ws/ssh${token ? `?token=${encodeURIComponent(token)}` : ''}`;
 }

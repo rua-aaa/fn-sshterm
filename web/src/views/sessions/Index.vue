@@ -169,10 +169,20 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import { Refresh, Expand, Fold, Monitor, Connection } from '@element-plus/icons-vue';
 import Xterm from '@/components/Xterm.vue';
-import { deleteProfile, fetchProfiles, fetchSelf, saveProfile, wsUrl, apiBase } from '@/api/api';
+import {
+  checkToken,
+  deleteProfile,
+  fetchProfiles,
+  fetchSecret,
+  fetchSelf,
+  saveProfile,
+  setToken,
+  wsUrl,
+  apiBase,
+} from '@/api/api';
 
 const profiles = ref([]);
 const sessions = ref([]);
@@ -189,6 +199,48 @@ watch(sideCollapsed, (v) => {
 });
 
 const isDark = ref(document.documentElement.classList.contains('dark'));
+
+/** 首次使用/令牌失效时引导输入访问令牌，成功后持久化到 localStorage */
+const ensureToken = async () => {
+  if (await checkToken()) return true;
+  let value = '';
+  try {
+    const r = await ElMessageBox.prompt(
+      '首次使用需输入访问令牌（令牌见 sshterm 启动日志，或由 SSHTERM_TOKEN 环境变量指定）',
+      '访问鉴权',
+      { confirmButtonText: '确定', cancelButtonText: '取消', inputPattern: /\S+/, inputErrorMessage: '令牌不能为空' }
+    );
+    value = (r.value || '').trim();
+  } catch {
+    return false;
+  }
+  setToken(value);
+  if (await checkToken()) {
+    ElMessage.success('令牌已生效');
+    return true;
+  }
+  ElMessage.error('令牌无效，请核对后重试');
+  return false;
+};
+
+/** 连接已保存配置时按需拉取凭据（列表接口已脱敏） */
+const ensureSecret = async () => {
+  if (!quick.id) return;
+  const needPwd = quick.auth === 'password' && !quick.password;
+  const needKey = quick.auth === 'key' && !quick.privateKey;
+  if (!needPwd && !needKey) return;
+  try {
+    const r = await fetchSecret(quick.id);
+    const d = (r && r.data) || {};
+    if (needPwd) quick.password = d.password || '';
+    if (needKey) {
+      quick.privateKey = d.privateKey || '';
+      quick.passphrase = quick.passphrase || d.passphrase || '';
+    }
+  } catch {
+    /* 凭据不可用时交由用户手动输入 */
+  }
+};
 
 const selfMeta = computed(() => {
   if (!selfInfo.value) return '检测中…';
@@ -448,7 +500,7 @@ const openSocket = (session) => {
         : '正在启动本机 Shell…';
 
   const url = wsUrl();
-  safeWrite(session, `\r\n\x1b[36m[sshterm]\x1b[0m WS ${url} mode=${mode}\r\n`);
+  safeWrite(session, `\r\n\x1b[36m[sshterm]\x1b[0m WS ${url.replace(/token=[^&]+/, 'token=***')} mode=${mode}\r\n`);
 
   let ws;
   try {
@@ -459,6 +511,7 @@ const openSocket = (session) => {
     safeWrite(session, `\r\n\x1b[31m[sshterm]\x1b[0m ${session.message}\r\n`);
     return;
   }
+  ws.binaryType = 'arraybuffer';
   session.ws = ws;
 
   const fail = (msg) => {
@@ -467,7 +520,7 @@ const openSocket = (session) => {
     safeWrite(session, `\r\n\x1b[31m[sshterm]\x1b[0m ${msg}\r\n`);
     safeWrite(
       session,
-      `\x1b[33m提示\x1b[0m: 请用 Chrome 打开 http://NAS-IP:1070/ （端口直连）。网关/iframe 可能不转发 WebSocket。\r\n`
+      `\x1b[33m提示\x1b[0m: 请用 Chrome 打开 http://NAS-IP:1070/ （端口直连）。网关/iframe 可能不转发 WebSocket；若令牌未配置，请先在启动日志获取令牌。\r\n`
     );
     ElMessage.error(msg);
   };
@@ -512,6 +565,11 @@ const openSocket = (session) => {
   };
 
   ws.onmessage = (evt) => {
+    if (typeof evt.data !== 'string') {
+      // 二进制通道：字节流原样写入，避免 UTF-8 跨 chunk 解码乱码
+      safeWrite(session, new Uint8Array(evt.data));
+      return;
+    }
     let msg;
     try {
       msg = JSON.parse(evt.data);
@@ -583,6 +641,7 @@ const doQuickConnect = async () => {
 
   connecting.value = true;
   try {
+    await ensureSecret();
     if (quick.save) {
       await saveProfile({
         id: quick.id || undefined,
@@ -692,9 +751,12 @@ const onThemeDom = () => {
 };
 
 onMounted(async () => {
-  await loadSelf();
-  await loadProfiles();
-  await ensureLocalProfile();
+  const authorized = await ensureToken().catch(() => false);
+  if (authorized) {
+    await loadSelf();
+    await loadProfiles();
+    await ensureLocalProfile();
+  }
   if (!sessions.value.length) {
     const s = createSession({ ...blankProfile(), name: '新会话', host: '', username: '' });
     s.status = 'idle';

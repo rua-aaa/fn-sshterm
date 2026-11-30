@@ -4,6 +4,7 @@ const http = require('http');
 const net = require('net');
 const os = require('os');
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const { Client } = require('ssh2');
@@ -54,6 +55,40 @@ const SOCKET_PATH =
   process.env.SSHTERM_SOCKET ||
   (process.env.TRIM_APPDEST ? path.join(process.env.TRIM_APPDEST, 'app.sock') : '');
 
+/**
+ * 访问令牌：优先环境变量 SSHTERM_TOKEN，否则从数据目录读取/生成（文件权限 0600）。
+ * 所有 API 与 WebSocket 均需携带令牌，防止未授权访问与凭据批量泄露。
+ */
+function resolveAccessToken() {
+  if (process.env.SSHTERM_TOKEN && process.env.SSHTERM_TOKEN.trim()) {
+    return process.env.SSHTERM_TOKEN.trim();
+  }
+  const file = path.join(DATA_DIR, 'token');
+  try {
+    if (fs.existsSync(file)) {
+      const t = fs.readFileSync(file, 'utf8').trim();
+      if (t) return t;
+    }
+    const t = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(file, t, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {}
+    return t;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+const ACCESS_TOKEN = resolveAccessToken();
+
+const VERSION = (() => {
+  try {
+    return require(path.join(ROOT, 'package.json')).version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+})();
+
 function readProfiles() {
   try {
     if (!fs.existsSync(PROFILES_FILE)) return [];
@@ -67,6 +102,9 @@ function writeProfiles(list) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(PROFILES_FILE, JSON.stringify(list, null, 2), 'utf8');
+    try {
+      fs.chmodSync(PROFILES_FILE, 0o600);
+    } catch { /* win32 或非属主，忽略 */ }
   } catch (e) {
     console.error('[sshterm] write profiles failed:', e.message);
   }
@@ -74,6 +112,31 @@ function writeProfiles(list) {
 
 function sendJson(res, data, status = 200) {
   res.status(status).json(data);
+}
+
+/** 提取请求携带的访问令牌：Authorization: Bearer <t> 或 ?token=<t> */
+function extractToken(req) {
+  const h = String(req.headers.authorization || '');
+  if (/^Bearer\s+/i.test(h)) return h.replace(/^Bearer\s+/i, '').trim();
+  try {
+    const q = new URL(req.url, 'http://localhost').searchParams.get('token');
+    if (q) return q.trim();
+  } catch {}
+  return '';
+}
+
+/** 鉴权中间件：令牌不匹配一律 401 */
+function requireToken(req, res, next) {
+  const origin = req.headers.origin || '-';
+  if (extractToken(req) !== ACCESS_TOKEN) {
+    console.log(`[sshterm] auth rejected path=${req.path} origin=${origin}`);
+    return sendJson(res, { ok: false, message: '未授权：缺少或无效的访问令牌' }, 401);
+  }
+  next();
+}
+
+function tokenCheckHandler(req, res) {
+  sendJson(res, { ok: true });
 }
 
 function ensureIframeHeaders(res) {
@@ -266,7 +329,7 @@ async function selfHandler(_req, res) {
 
   sendJson(res, {
     ok: true,
-    version: '1.0.4',
+    version: VERSION,
     hostname,
     platform: `${process.platform} ${os.arch()}`,
     node: process.version,
@@ -324,14 +387,34 @@ h1{color:#2c6dee;margin:0 0 12px}code{background:#f1f4f9;padding:2px 6px;border-
 }
 
 function spaHandler(req, res, next) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
   if (req.path.startsWith('/api') || req.path.startsWith('/ws')) return next();
   const indexFile = path.join(WEB_DIST, 'index.html');
   if (fs.existsSync(indexFile)) return res.sendFile(indexFile);
   next();
 }
 
+/** 列表脱敏：不再批量下发 password/privateKey/passphrase，凭据按需单条获取 */
+function sanitizeProfile(p) {
+  const { password, privateKey, passphrase, ...rest } = p || {};
+  return rest;
+}
+
 function profilesList(_req, res) {
-  sendJson(res, readProfiles());
+  sendJson(res, readProfiles().map(sanitizeProfile));
+}
+
+function profileSecret(req, res) {
+  const item = readProfiles().find((c) => c.id === req.params.id);
+  if (!item) return sendJson(res, { ok: false, message: '配置不存在' }, 404);
+  sendJson(res, {
+    ok: true,
+    data: {
+      password: item.password || '',
+      privateKey: item.privateKey || '',
+      passphrase: item.passphrase || '',
+    },
+  });
 }
 
 function profilesSave(req, res) {
@@ -380,7 +463,7 @@ function healthHandler(_req, res) {
   sendJson(res, {
     ok: true,
     name: 'sshterm',
-    version: '1.0.4',
+    version: VERSION,
     time: Date.now(),
     port: PORT,
     runtime: rt.runtime,
@@ -393,10 +476,12 @@ function healthHandler(_req, res) {
 }
 
 app.get('/api/health', healthHandler);
-app.get('/api/self', selfHandler);
-app.get('/api/profiles', profilesList);
-app.post('/api/profiles', profilesSave);
-app.delete('/api/profiles/:id', profilesDelete);
+app.post('/api/auth', requireToken, tokenCheckHandler);
+app.get('/api/self', requireToken, selfHandler);
+app.get('/api/profiles', requireToken, profilesList);
+app.get('/api/profiles/:id/secret', requireToken, profileSecret);
+app.post('/api/profiles', requireToken, profilesSave);
+app.delete('/api/profiles/:id', requireToken, profilesDelete);
 
 const gwRouter = express.Router();
 gwRouter.use(express.json({ limit: '2mb' }));
@@ -405,15 +490,17 @@ gwRouter.use((req, res, next) => {
   next();
 });
 gwRouter.get('/api/health', healthHandler);
-gwRouter.get('/api/self', selfHandler);
-gwRouter.get('/api/profiles', profilesList);
-gwRouter.post('/api/profiles', profilesSave);
-gwRouter.delete('/api/profiles/:id', profilesDelete);
+gwRouter.post('/api/auth', requireToken, tokenCheckHandler);
+gwRouter.get('/api/self', requireToken, selfHandler);
+gwRouter.get('/api/profiles', requireToken, profilesList);
+gwRouter.get('/api/profiles/:id/secret', requireToken, profileSecret);
+gwRouter.post('/api/profiles', requireToken, profilesSave);
+gwRouter.delete('/api/profiles/:id', requireToken, profilesDelete);
 if (fs.existsSync(WEB_DIST)) {
   gwRouter.use(express.static(WEB_DIST, { index: false, cacheControl: false }));
 }
 gwRouter.get('/', indexHandler);
-gwRouter.get('*', spaHandler);
+gwRouter.use(spaHandler);
 app.use(GATEWAY_PREFIX, gwRouter);
 app.use('/app/sshterm', gwRouter);
 
@@ -421,7 +508,7 @@ app.get('/', indexHandler);
 if (fs.existsSync(WEB_DIST)) {
   app.use(express.static(WEB_DIST, { index: false, cacheControl: false }));
 }
-app.get('*', spaHandler);
+app.use(spaHandler);
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
@@ -431,6 +518,16 @@ function send(ws, type, data) {
   if (ws.readyState !== ws.OPEN) return;
   try {
     ws.send(JSON.stringify({ type, data }));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 二进制透传：字节流原样下发，避免 UTF-8 多字节字符跨 chunk 被截断成乱码 */
+function sendBinary(ws, buf) {
+  if (ws.readyState !== ws.OPEN) return;
+  try {
+    ws.send(buf);
   } catch {
     /* ignore */
   }
@@ -521,8 +618,8 @@ function attachLocalShell(ws, sessionId, mode, cols, rows) {
       ? '\r\n\x1b[32m[sshterm]\x1b[0m host shell via nsenter (NAS 宿主机)\r\n'
       : `\r\n\x1b[32m[sshterm]\x1b[0m local shell (${kind}) runtime=${detectRuntime().runtime}\r\n`;
 
-  child.stdout.on('data', (buf) => send(ws, 'data', buf.toString('utf8')));
-  child.stderr.on('data', (buf) => send(ws, 'data', buf.toString('utf8')));
+  child.stdout.on('data', (buf) => sendBinary(ws, buf));
+  child.stderr.on('data', (buf) => sendBinary(ws, buf));
   child.on('error', (err) => {
     send(ws, 'status', { state: 'error', message: `shell 错误: ${err.message}` });
   });
@@ -585,8 +682,8 @@ function attachSsh(ws, sessionId, data) {
       entry.stream = stream;
       send(ws, 'status', { state: 'connected', message: `已连接 ${username}@${host}`, sessionId, mode: 'ssh' });
       send(ws, 'data', `\r\n\x1b[32m[sshterm]\x1b[0m SSH connected ${username}@${host}:${port}\r\n`);
-      stream.on('data', (chunk) => send(ws, 'data', chunk.toString('utf8')));
-      stream.stderr.on('data', (chunk) => send(ws, 'data', chunk.toString('utf8')));
+      stream.on('data', (chunk) => sendBinary(ws, chunk));
+      stream.stderr.on('data', (chunk) => sendBinary(ws, chunk));
       stream.on('close', () => {
         send(ws, 'status', { state: 'closed', message: '远程 shell 已退出' });
         try {
@@ -614,8 +711,19 @@ function attachSsh(ws, sessionId, data) {
       sessions.delete(sessionId);
     }
   });
-  conn.on('keyboard-interactive', (n, i, l, prompts, finish) => {
-    finish(password ? prompts.map(() => password) : []);
+  conn.on('keyboard-interactive', (name, instruction, lang, prompts, finish) => {
+    // 仅单一口令提示时回填密码；多提示（2FA/OTP）不再盲目回填，避免密码被当作验证码逐个发送
+    if (password && prompts && prompts.length === 1) {
+      finish([password]);
+      return;
+    }
+    if (password && prompts && prompts.length > 1) {
+      send(ws, 'status', {
+        state: 'error',
+        message: '目标要求多因子交互（多个提示），本工具暂不支持自动应答，请改用单因素认证或手动输入验证码后重试',
+      });
+    }
+    finish([]);
   });
 
   const connectCfg = { host, port, username, keepaliveInterval: 15000, readyTimeout: 20000 };
@@ -701,11 +809,6 @@ function handleSocket(ws) {
           s.stream.setWindow(rows, cols, 0, 0);
         } catch {}
       }
-      if (s.child && s.child.stdin) {
-        try {
-          s.child.stdin.write(`export COLUMNS=${cols} LINES=${rows}\n`);
-        } catch {}
-      }
       return;
     }
 
@@ -723,14 +826,22 @@ const WS_PATHS = new Set(['/ws/ssh', `${GATEWAY_PREFIX}/ws/ssh`, '/app/sshterm/w
 
 function upgradeHandler(req, socket, head) {
   let pathname = '/';
+  let token = '';
   try {
-    pathname = new URL(req.url, 'http://localhost').pathname;
+    const u = new URL(req.url, 'http://localhost');
+    pathname = u.pathname;
+    token = u.searchParams.get('token') || '';
   } catch {
     pathname = req.url || '/';
   }
-  console.log(`[sshterm] ws upgrade ${pathname}`);
+  const origin = req.headers.origin || '-';
   if (!WS_PATHS.has(pathname)) {
     console.log(`[sshterm] ws upgrade rejected path=${pathname}`);
+    socket.destroy();
+    return;
+  }
+  if (token !== ACCESS_TOKEN) {
+    console.log(`[sshterm] ws upgrade rejected unauthorized path=${pathname} origin=${origin}`);
     socket.destroy();
     return;
   }
@@ -748,6 +859,7 @@ function startListen() {
     console.log(`[sshterm] data=${DATA_DIR}`);
     console.log(`[sshterm] web=${WEB_DIST}`);
     if (SOCKET_PATH) console.log(`[sshterm] socket=${SOCKET_PATH}`);
+    console.log(`[sshterm] access token: ${ACCESS_TOKEN.slice(0, 4)}***（完整值见 ${path.join(DATA_DIR, 'token')} 或 SSHTERM_TOKEN，用于 API 与 WebSocket 鉴权）`);
   };
 
   server.once('error', (err) => {
