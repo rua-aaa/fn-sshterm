@@ -1,13 +1,13 @@
 appname=sshterm
-version=1.0.9
+version=1.2.0
 display_name=SSH Terminal
-desc="""网页 SSH 终端（xterm.js）。1.0.8 以 root 运行，本机 Shell 可直接管理系统（无需 sudo）。"""
+desc="""网页 SSH 终端（xterm.js）。1.2.0 内置访问令牌鉴权，凭据安全存储；依赖应用中心 nodejs_v22，纯 JS 依赖。"""
 platform=all
 source=thirdparty
 maintainer=sshterm
-maintainer_url=https://github.com/snltty/fnpackup
+maintainer_url=https://github.com/rua-aaa/fn-sshterm
 distributor=sshterm
-distributor_url=https://github.com/snltty/fnpackup
+distributor_url=https://github.com/rua-aaa/fn-sshterm
 desktop_uidir=ui
 desktop_applaunchname=sshterm.Application
 service_port=1070
@@ -15,5 +15,5 @@ checkport=true
 ctl_stop=true
 install_dep_apps=nodejs_v22
 disable_authorization_path=true
-changelog=1.0.9 UI：大圆角、侧栏收窄可收缩、去掉左侧菜单，配置入口在顶栏
+changelog=1.2.0 安全：访问令牌鉴权（API/WS）、凭据脱敏与 0600 落盘；修复：中文乱码、resize 注入、2FA 误发密码、版本号统一
 

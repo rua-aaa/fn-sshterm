@@ -7,6 +7,9 @@ fpk-project/**/node_modules/
 fpk-project/**/data/
 fpk-project/sshterm/app/server/index.js
 fpk-project/sshterm/app/server/web/
+fpk-project/sshterm/app/config/
+fpk-project/sshterm/app.tgz
+fpk-project/sshterm/*.fpk
 fpk-tools/*.exe
 release/*.fpk
 web/dist/
